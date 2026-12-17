@@ -1,6 +1,6 @@
 """E.D.I.T.H Harness — clean-room multi-agent harness. Stdlib only."""
 from .core import (Budget, BudgetExceeded, GuardrailBlocked, Message, StreamChunk,
-                   ToolError, Trace, chunk_text)
+                   ToolError, Trace, chunk_text, truncate_text)
 from .guardrails import (check_action, check_input, check_output, injection_flags,
                          jailbreak_flags, pii_flags, redact, redact_pii,
                          validate_endpoint)
@@ -23,5 +23,5 @@ from .concurrency import ConcurrencyLimiter, ConcurrencyLimitExceeded
 from .observability import JsonFormatter, StructuredLogger, get_logger
 from .team import ROLES, DevTeam, Role, TeamReport, security_gate
 
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 __all__ = [n for n in dir() if not n.startswith("_")]

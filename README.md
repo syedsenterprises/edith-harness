@@ -15,7 +15,7 @@ parts that matter in production:
 | **Memory** | Episodic JSONL store, **hybrid BM25 + dense (embedding-like hash vectors) retrieval** with RRF fusion, **time decay** (30-day half-life, 0.25 floor) + per-item importance, embeddings-free `bm25`/`lexical` mode, tags, TTL expiry, extractive compaction ([docs](docs/retrieval.md)) |
 | **Tool protocols** | Per-agent `auto`/`native`/`json`/`text`: native JSON schemas + `tool_calls` (parallel calls, id-linked results), or prompt-only protocols for small models — same allowlist/approval path ([docs](docs/protocol.md)) |
 | **Guardrails** | Secret/card redaction in *and* out, **PII redaction** (email/phone/ID formats, opt-in per surface), prompt-injection + **jailbreak-pattern** flagging (treated as data, not orders), approval gates: spend/send/post/delete never run without explicit human approval; some actions denied outright |
-| **Budget** | Token / cost / step caps per run, enforced mid-loop |
+| **Budget** | Token / cost / step caps per run, enforced mid-loop; tool results capped head+tail before re-entering the loop (`max_tool_result_chars=8000`, `None` disables) |
 | **Eval** | Assertion cases (contains / not-contains / regex / latency), **JSONL datasets** (built-in `smoke`/`safety`/`tools`), pass rate, **regression comparison** against a baseline |
 | **Plugins** | Validated tool+model bundles, **atomic install**, enable/disable, **lifecycle hooks** (observe/veto, never approve), plugin dependencies, explicit entry-point discovery — nothing auto-loads ([docs](docs/plugins.md)) |
 | **Streaming** | Incremental provider chunks with pre-first-chunk fallback, native tool-call delta assembly, **split-secret-safe `redact_stream()`**, plus a safe redacted `run_stream()` stub ([docs](docs/streaming.md)) |

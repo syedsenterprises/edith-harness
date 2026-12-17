@@ -31,6 +31,26 @@ def chunk_text(text: str, max_chars: int = 24) -> list[str]:
     if cur: out.append(cur)
     return out
 
+def truncate_text(text: str, max_chars: int) -> str:
+    """Cap ``text`` at ``max_chars`` keeping head + tail (errors and
+    summaries usually live at the ends). Output never exceeds the cap;
+    the marker states exactly how many chars were omitted."""
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 32:
+        raise ValueError("max_chars must be an int >= 32")
+    text = str(text)
+    if len(text) <= max_chars:
+        return text
+    # Marker length depends on the omitted count; iterate once to fix it.
+    omitted = len(text)
+    for _ in range(3):
+        marker = f"\n...[truncated {omitted} chars]...\n"
+        keep = max_chars - len(marker)
+        if len(text) - keep == omitted:
+            break
+        omitted = len(text) - keep
+    head = keep * 2 // 3
+    return text[:head] + marker + text[-(keep - head):]
+
 @dataclass
 class Message:
     role: str  # system|user|assistant|tool

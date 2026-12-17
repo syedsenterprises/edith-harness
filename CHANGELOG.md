@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.1.0 — 2026-12-17
+- **Tool-result truncation**: tool output re-entering the loop is capped
+  (`Harness(max_tool_result_chars=8000)` default, `None` disables,
+  min 64) head+tail via new `truncate_text()` — an unbounded file/API
+  dump can no longer blow context+budget in one step. Redaction runs
+  before truncation; tool errors capped too; trace records
+  `chars`/`truncated`; Orchestrator steps inherit the cap. 10 new tests.
+
 ## 3.0.0 — 2026-12-17
 Major bump: defaults change (memory decay on; run flags now include
 jailbreak patterns). No APIs removed.

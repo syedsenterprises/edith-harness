@@ -303,8 +303,8 @@ class TestToolChoiceAndStreamingInterface(unittest.TestCase):
         self.assertEqual("".join(c.text for c in chunks), "hello world")
         self.assertTrue(chunks[-1].done)
 
-    def test_version_is_3(self):
-        self.assertEqual(edith_harness.__version__, "3.0.0")
+    def test_version_is_3_1(self):
+        self.assertEqual(edith_harness.__version__, "3.1.0")
 
 
 if __name__ == "__main__":

@@ -4,7 +4,8 @@ import json, re, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
-from .core import Budget, Message, StreamChunk, Trace, GuardrailBlocked, ToolError, chunk_text
+from .core import (Budget, Message, StreamChunk, Trace, GuardrailBlocked,
+                   ToolError, chunk_text, truncate_text)
 from .concurrency import ConcurrencyLimiter
 from .guardrails import check_input, check_output, injection_flags, jailbreak_flags
 from .memory import MemoryStore
@@ -50,7 +51,8 @@ class Harness:
                  plugins=None, _plugins_installed=False, *,
                  max_concurrent_runs: int | None = None,
                  limiter: ConcurrencyLimiter | None = None,
-                 logger=None, redact_pii_output: bool = False):
+                 logger=None, redact_pii_output: bool = False,
+                 max_tool_result_chars: int | None = 8000):
         self.router = router or default_router()
         self.tools = tools or builtin_registry()
         self.memory = memory or MemoryStore()
@@ -58,6 +60,16 @@ class Harness:
         self.plugins = plugins
         self.logger = logger            # StructuredLogger or None
         self.redact_pii_output = redact_pii_output
+        # Tool output is untrusted and unbounded (a file read / API dump can
+        # blow the context + budget in one step). Cap what re-enters the
+        # loop, head+tail; None disables. Redaction runs BEFORE truncation
+        # so a cut can never leave half a secret behind.
+        if max_tool_result_chars is not None and (
+                isinstance(max_tool_result_chars, bool)
+                or not isinstance(max_tool_result_chars, int)
+                or max_tool_result_chars < 64):
+            raise ValueError("max_tool_result_chars must be None or an int >= 64")
+        self.max_tool_result_chars = max_tool_result_chars
         if limiter is not None and max_concurrent_runs is not None:
             raise ValueError("pass limiter or max_concurrent_runs, not both")
         self.limiter = limiter or (ConcurrencyLimiter(max_concurrent_runs)
@@ -170,17 +182,25 @@ class Harness:
                     # Feed tool failures back so the model can recover instead
                     # of killing the run; GuardrailBlocked still propagates.
                     trace.log("tool", name=call.name, ok=False)
-                    messages.append(Message("tool", f"error: {e}", call.name,
+                    err = f"error: {e}"
+                    if self.max_tool_result_chars is not None:
+                        err = truncate_text(err, self.max_tool_result_chars)
+                    messages.append(Message("tool", err, call.name,
                                             tool_call_id=call.id))
                     continue
-                trace.log("tool", name=call.name, ok=True)
+                out = check_output(str(result), pii=self.redact_pii_output)
+                truncated = (self.max_tool_result_chars is not None
+                             and len(out) > self.max_tool_result_chars)
+                if truncated:
+                    out = truncate_text(out, self.max_tool_result_chars)
+                trace.log("tool", name=call.name, ok=True,
+                          chars=len(out), truncated=truncated)
                 self._emit_hook("after_tool", {"agent": agent.name,
                                                "tool": call.name, "ok": True})
                 self._log("tool_call", run_id=trace.run_id, agent=agent.name,
                           tool=call.name, ok=True)
-                messages.append(Message(
-                    "tool", check_output(str(result), pii=self.redact_pii_output),
-                    call.name, tool_call_id=call.id))
+                messages.append(Message("tool", out, call.name,
+                                        tool_call_id=call.id))
         raise RuntimeError("max steps reached without final answer")
 
     def run_stream(self, agent: Agent, task: str, *, approved: bool = False,
@@ -246,7 +266,8 @@ class Orchestrator:
                                     _plugins_installed=True,
                                     limiter=self.harness.limiter,
                                     logger=self.harness.logger,
-                                    redact_pii_output=self.harness.redact_pii_output)
+                                    redact_pii_output=self.harness.redact_pii_output,
+                                    max_tool_result_chars=self.harness.max_tool_result_chars)
                         return step.id, h.run(step.agent, task).text
                     except Exception as e:
                         last = e; time.sleep(0.05 * (2 ** attempt))
