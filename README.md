@@ -25,7 +25,24 @@ python -m edith_harness.cli demo     # DAG + tools + memory, offline
 python -m edith_harness.cli eval     # eval suite
 python -m edith_harness.cli route    # model ranking
 python -m edith_harness.cli ask "calc: 6*7"
+python -m edith_harness.cli team "add a health-check endpoint"        # full 7-role pipeline
+python -m edith_harness.cli team --quick --out report.md "fix the parser"
 python -m unittest discover -s tests -v
+```
+
+## Dev team
+
+Seven specialist roles — **architect → coder → reviewer / tester / security**
+(parallel) **→ devops → docs** — run as a gated DAG pipeline. A deterministic
+security gate scans the coder output (eval/exec, shell, unsafe deserialisation,
+hardcoded secrets, TLS-off, destructive SQL); verdict is `NEEDS_WORK` on any
+finding, else `READY_FOR_HUMAN_REVIEW`. The team never merges or deploys
+itself — a human decides.
+
+```python
+from edith_harness import DevTeam
+report = DevTeam().run("add rate limiting to the API")   # quick=True for 3 roles
+print(report.verdict); print(report.to_markdown())
 ```
 
 ## Use it

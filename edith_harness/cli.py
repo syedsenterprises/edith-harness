@@ -1,10 +1,11 @@
-"""CLI: python -m edith_harness.cli demo|ask|route|eval"""
+"""CLI: python -m edith_harness.cli demo|ask|route|eval|team [--quick] [--out FILE] "task" """
 from __future__ import annotations
 import json, sys
 from .agents import Agent, Harness, Orchestrator, Step
 from .eval import Case, run_eval
 from .memory import MemoryStore
 from .router import default_router
+from .team import DevTeam
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -33,6 +34,16 @@ def main(argv=None) -> int:
         ])
         for k, v in out.items(): print(f"{k}: {v}")
         print("audit:", h.tools.audit)
+    elif cmd == "team":
+        args = argv[1:]; quick = "--quick" in args; out = None
+        if "--out" in args:
+            i = args.index("--out"); out = args[i+1]; args = args[:i] + args[i+2:]
+        task = " ".join(a for a in args if a != "--quick") or "improve this codebase"
+        rep = DevTeam().run(task, quick=quick)
+        md = rep.to_markdown(); print(md)
+        if out:
+            from pathlib import Path; Path(out).write_text(md, encoding="utf-8")
+            print(f"\n[saved {out}]")
     else:
         print(__doc__); return 2
     return 0

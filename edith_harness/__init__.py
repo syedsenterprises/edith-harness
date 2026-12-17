@@ -7,6 +7,7 @@ from .router import (CircuitBreaker, EchoProvider, ModelCard, OpenAICompatProvid
                      Router, RuleProvider, default_router)
 from .agents import Agent, Harness, Orchestrator, RunResult, Step
 from .eval import Case, compare, run_eval
+from .team import ROLES, DevTeam, Role, TeamReport, security_gate
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 __all__ = [n for n in dir() if not n.startswith("_")]
