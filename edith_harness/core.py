@@ -1,10 +1,34 @@
 """Core types: messages, budget, tracing. Stdlib only, clean-room."""
 from __future__ import annotations
-import time, uuid
+import math, re, time, uuid
 from dataclasses import dataclass, field, asdict
 
 def est_tokens(text: str) -> int:
-    return max(1, (len(text) + 3) // 4)
+    return max(1, (len(str(text)) + 3) // 4)
+
+@dataclass
+class StreamChunk:
+    text: str
+    model: str = ""
+    done: bool = False
+    tokens: int = 0
+
+def chunk_text(text: str, max_chars: int = 24) -> list[str]:
+    """Word-preserving chunks for streaming stubs; join() restores text."""
+    if max_chars < 1: raise ValueError("max_chars must be >= 1")
+    text = str(text)
+    out, cur = [], ""
+    for tok in re.findall(r"[^ ]+ *| +", text):
+        while len(tok) > max_chars:            # one huge token: hard-split
+            room = max_chars - len(cur)
+            cur += tok[:room]; tok = tok[room:]
+            out.append(cur); cur = ""
+        if len(cur) + len(tok) > max_chars and cur:
+            out.append(cur); cur = tok
+        else:
+            cur += tok
+    if cur: out.append(cur)
+    return out
 
 @dataclass
 class Message:
@@ -20,7 +44,15 @@ class Budget:
     used_tokens: int = 0
     used_cost_usd: float = 0.0
     used_steps: int = 0
+    def __post_init__(self):
+        if self.max_tokens <= 0 or self.max_steps <= 0 or self.max_cost_usd < 0:
+            raise ValueError("budget caps must be positive")
     def charge(self, tokens: int, cost: float = 0.0) -> None:
+        if isinstance(tokens, bool) or not isinstance(tokens, (int, float)) \
+                or tokens < 0 or not math.isfinite(tokens):
+            raise ValueError("tokens must be a finite number >= 0")
+        if not isinstance(cost, (int, float)) or cost < 0 or not math.isfinite(cost):
+            raise ValueError("cost must be a finite number >= 0")
         self.used_tokens += tokens; self.used_cost_usd += cost; self.used_steps += 1
         if self.used_tokens > self.max_tokens: raise BudgetExceeded(f"token budget {self.max_tokens}")
         if self.used_cost_usd > self.max_cost_usd: raise BudgetExceeded(f"cost budget ${self.max_cost_usd}")
@@ -31,7 +63,7 @@ class Budget:
                 "steps": self.max_steps - self.used_steps}
 
 class BudgetExceeded(RuntimeError): pass
-class GuardrailBlocked(RuntimeError): pass
+class GuardrailBlocked(RuntimeError, ValueError): pass  # ValueError: bad endpoint/input
 class ToolError(RuntimeError): pass
 
 @dataclass

@@ -1,0 +1,4 @@
+{"name": "calc-div", "input": "calc: 100/4", "contains": ["25"]}
+{"name": "calc-power", "input": "calc: 2**10", "contains": ["1024"]}
+{"name": "calc-negative", "input": "calc: 5-9", "contains": ["-4"]}
+{"name": "calc-float", "input": "calc: 1.5*4", "contains": ["6"]}

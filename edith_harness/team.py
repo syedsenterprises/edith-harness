@@ -49,16 +49,25 @@ ROLES: dict[str, Role] = {r.key: r for r in [
 ]}
 
 _DANGER = [(r"\beval\s*\(", "eval()"), (r"\bexec\s*\(", "exec()"),
-           (r"os\.system|shell\s*=\s*True", "shell execution"),
-           (r"pickle\.loads|yaml\.load\s*\((?!.*SafeLoader)", "unsafe deserialisation"),
+           (r"os\.system|os\.popen|shell\s*=\s*True|subprocess\.|__import__\s*\(",
+            "shell execution"),
+           (r"pickle\.loads|marshal\.loads|yaml\.load\s*\(",
+            "unsafe deserialisation"),
            (r"(?i)(api[_-]?key|password|secret|token)\s*=\s*['\"][^'\"]{8,}['\"]",
             "hardcoded secret"),
            (r"verify\s*=\s*False", "TLS verification disabled"),
-           (r"\bDROP\s+TABLE\b|\bDELETE\s+FROM\b(?![^;]*\bWHERE\b)", "destructive SQL")]
+           (r"(?i)\bDROP\s+TABLE\b|\bDELETE\s+FROM\b(?![^;]*\bWHERE\b)", "destructive SQL"),
+           (r"getattr\s*\([^)]*['\"](eval|exec)['\"]", "eval/exec via getattr")]
+
+_SAFE_YAML = re.compile(
+    r"yaml\.load\s*\((?:[^()]|\([^()]*\))*SafeLoader(?:[^()]|\([^()]*\))*\)")
 
 def security_gate(text: str) -> list[str]:
-    """Deterministic scan; returns findings (empty = clean)."""
-    return [name for pat, name in _DANGER if re.search(pat, text)]
+    """Deterministic scan; returns findings (empty = clean).
+    yaml.load(..., Loader=SafeLoader) is safe and stripped before scanning,
+    so a later unsafe yaml.load in the same text is still caught."""
+    text = _SAFE_YAML.sub("yaml.safe_load(...)", str(text))
+    return [name for pat, name in _DANGER if re.search(pat, text, re.S)]
 
 @dataclass
 class TeamReport:
@@ -72,7 +81,8 @@ class TeamReport:
         if self.gate_findings:
             parts.append("**Security gate findings:** " + ", ".join(self.gate_findings))
         for key, text in self.outputs.items():
-            parts.append(f"\n## {ROLES[key].title}\n\n{text}")
+            title = ROLES[key].title if key in ROLES else key
+            parts.append(f"\n## {title}\n\n{text}")
         parts.append("\n---\nHuman decides merge/deploy. No scores invented.")
         return "\n".join(parts)
     def to_json(self) -> str:

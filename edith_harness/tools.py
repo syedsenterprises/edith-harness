@@ -1,6 +1,6 @@
 """Tool registry: schema validation, permission tiers, timeout, audit log."""
 from __future__ import annotations
-import ast, datetime, json, operator
+import ast, datetime, json, math, operator, re
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,8 +25,54 @@ class ToolRegistry:
         self.tools: dict[str, Tool] = {}
         self.audit: list[dict] = []
 
-    def register(self, tool: Tool) -> Tool:
+    def register(self, tool: Tool, *, replace: bool = False) -> Tool:
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", str(tool.name)):
+            raise ToolError(f"bad tool name '{tool.name}'")
+        if tool.permission not in ("read", "write", "dangerous"):
+            raise ToolError(f"bad permission '{tool.permission}'")
+        if not (tool.timeout_s > 0) or not math.isfinite(tool.timeout_s):
+            raise ToolError("timeout_s must be positive and finite")
+        if tool.name in self.tools and not replace:
+            raise ToolError(f"tool '{tool.name}' already registered")
         self.tools[tool.name] = tool; return tool
+
+    def unregister(self, name: str) -> Tool:
+        try: return self.tools.pop(name)
+        except KeyError: raise ToolError(f"unknown tool '{name}'") from None
+
+    def get(self, name: str) -> Tool:
+        try: return self.tools[name]
+        except KeyError: raise ToolError(f"unknown tool '{name}'") from None
+
+    def names(self) -> list[str]: return sorted(self.tools)
+    def __contains__(self, name): return name in self.tools
+    def __len__(self): return len(self.tools)
+    def __iter__(self): return iter(self.tools.values())
+
+    def manifest(self) -> list[dict]:
+        """JSON-schema-ish export for UIs / other harnesses. No callables."""
+        out = []
+        for t in self.tools.values():
+            props = {k: {kk: vv for kk, vv in v.items() if kk != "required"}
+                     for k, v in t.schema.items()}
+            out.append({"name": t.name, "description": t.description,
+                        "permission": t.permission, "timeout_s": t.timeout_s,
+                        "parameters": {"type": "object", "properties": props,
+                                       "required": sorted(k for k, v in t.schema.items()
+                                                          if v.get("required")),
+                                       "additionalProperties": False}})
+        return out
+
+    def merge(self, other: "ToolRegistry", *, overwrite: bool = False) -> list[str]:
+        """Merge another registry atomically: a clash merges nothing."""
+        clash = [n for n in other.tools if n in self.tools]
+        if clash and not overwrite:
+            raise ToolError(f"tool name collision: {sorted(clash)}")
+        for t in other.tools.values():  # validate all before mutating
+            ToolRegistry().register(t)
+        for t in other.tools.values():
+            self.tools[t.name] = t
+        return sorted(other.tools)
 
     def tool(self, name: str, description: str, schema: dict | None = None,
              permission: str = "read", timeout_s: float = 10.0):
@@ -52,12 +98,36 @@ class ToolRegistry:
                     raise ToolError(f"{tool.name}: arg '{key}' must be {spec['type']}")
                 if not isinstance(args[key], want):
                     raise ToolError(f"{tool.name}: arg '{key}' must be {spec['type']}")
+            if key in args:
+                self._validate_value(tool, key, spec, args[key])
         extra = set(args) - set(tool.schema)
         if extra and tool.schema:
             raise ToolError(f"{tool.name}: unknown args {sorted(extra)}")
 
+    @staticmethod
+    def _validate_value(tool: Tool, key: str, spec: dict, value) -> None:
+        def bad(why): raise ToolError(f"{tool.name}: arg '{key}' {why}")
+        if "enum" in spec and value not in spec["enum"]:
+            bad(f"must be one of {spec['enum']!r}")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if not math.isfinite(value): bad("must be finite")
+            if "minimum" in spec and value < spec["minimum"]: bad(f"< minimum {spec['minimum']}")
+            if "maximum" in spec and value > spec["maximum"]: bad(f"> maximum {spec['maximum']}")
+        if isinstance(value, str):
+            if "minLength" in spec and len(value) < spec["minLength"]: bad("too short")
+            if "maxLength" in spec and len(value) > spec["maxLength"]: bad("too long")
+            if "pattern" in spec:
+                if len(spec["pattern"]) > 200: bad("pattern too long")
+                try: ok = re.fullmatch(spec["pattern"], value)
+                except re.error as e: bad(f"has bad pattern ({e})")
+                if not ok: bad("does not match pattern")
+        if isinstance(value, list):
+            if "minItems" in spec and len(value) < spec["minItems"]: bad("too few items")
+            if "maxItems" in spec and len(value) > spec["maxItems"]: bad("too many items")
+
     def call(self, name: str, args: dict | None = None, *, approved: bool = False):
-        args = args or {}
+        if args is None: args = {}
+        if not isinstance(args, dict): raise ToolError("args must be an object")
         tool = self.tools.get(name)
         if not tool: raise ToolError(f"unknown tool '{name}'")
         if tool.permission == "dangerous":
@@ -66,14 +136,17 @@ class ToolRegistry:
                 raise GuardrailBlocked(f"tool '{name}' is dangerous; needs approval")
         self._validate(tool, args)
         entry = {"tool": name, "args": redact(json.dumps(args, default=str))[:300], "ok": False}
+        ex = ThreadPoolExecutor(max_workers=1)
         try:
-            with ThreadPoolExecutor(max_workers=1) as ex:
-                result = ex.submit(tool.func, **args).result(timeout=tool.timeout_s)
+            result = ex.submit(tool.func, **args).result(timeout=tool.timeout_s)
             entry["ok"] = True
             return result
         except FuturesTimeout:
+            # shutdown(wait=True) here would block until the hung tool
+            # finishes, making the timeout meaningless.
             raise ToolError(f"{name}: timed out after {tool.timeout_s}s")
         finally:
+            ex.shutdown(wait=False, cancel_futures=True)
             self.audit.append(entry)
 
 def _approval_names():
@@ -84,14 +157,51 @@ def _approval_names():
 _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
         ast.Div: operator.truediv, ast.Mod: operator.mod, ast.Pow: operator.pow,
         ast.USub: operator.neg, ast.UAdd: operator.pos}
-def _eval(node):
-    if isinstance(node, ast.Expression): return _eval(node.body)
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)): return node.value
+def _eval(node, depth=0):
+    if depth > 50: raise ToolError("calculator: expression too deep")
+    if isinstance(node, ast.Expression): return _eval(node.body, depth+1)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) \
+            and not isinstance(node.value, bool):
+        if isinstance(node.value, float) and not math.isfinite(node.value):
+            raise ToolError("calculator: non-finite number")
+        return node.value
     if isinstance(node, ast.BinOp) and type(node.op) in _OPS:
-        return _OPS[type(node.op)](_eval(node.left), _eval(node.right))
+        left, right = _eval(node.left, depth+1), _eval(node.right, depth+1)
+        if isinstance(node.op, ast.Pow):
+            # 9**9**9 would hang/OOM; bound result size before computing.
+            if abs(right) > 1000 or (abs(left) > 1 and right > 0
+                    and right * math.log10(abs(left)) > 1000):
+                raise ToolError("calculator: power result too large")
+        try:
+            out = _OPS[type(node.op)](left, right)
+        except (ZeroDivisionError, OverflowError) as e:
+            raise ToolError(f"calculator: {e}") from e
+        if isinstance(out, int) and out.bit_length() > 4096:
+            raise ToolError("calculator: result too large")
+        if isinstance(out, float) and not math.isfinite(out):
+            raise ToolError("calculator: non-finite result")
+        if isinstance(out, complex):
+            raise ToolError("calculator: complex result not supported")
+        return out
     if isinstance(node, ast.UnaryOp) and type(node.op) in _OPS:
-        return _OPS[type(node.op)](_eval(node.operand))
+        return _OPS[type(node.op)](_eval(node.operand, depth+1))
     raise ToolError("calculator: only arithmetic allowed")
+
+def _calculate(expression: str):
+    if len(expression) > 200: raise ToolError("calculator: expression too long")
+    depth = peak = 0
+    for ch in expression:
+        depth += (ch == "(") - (ch == ")")
+        peak = max(peak, depth)
+        if depth < 0: raise ToolError("calculator: unbalanced parentheses")
+    if peak > 50: raise ToolError("calculator: expression too deep")
+    try:
+        tree = ast.parse(expression, mode="eval")
+    except (SyntaxError, ValueError, RecursionError) as e:
+        raise ToolError(f"calculator: bad expression ({e})") from e
+    if sum(1 for _ in ast.walk(tree)) > 100:
+        raise ToolError("calculator: expression too complex")
+    return _eval(tree)
 
 def builtin_registry(sandbox_root: str | Path | None = None) -> ToolRegistry:
     reg = ToolRegistry()
@@ -100,7 +210,7 @@ def builtin_registry(sandbox_root: str | Path | None = None) -> ToolRegistry:
     @reg.tool("calculator", "Evaluate an arithmetic expression",
               {"expression": {"type": "string", "required": True}})
     def calculator(expression: str):
-        return _eval(ast.parse(expression, mode="eval"))
+        return _calculate(expression)
 
     @reg.tool("clock", "Current local date/time ISO")
     def clock():
@@ -116,9 +226,13 @@ def builtin_registry(sandbox_root: str | Path | None = None) -> ToolRegistry:
               {"path": {"type": "string", "required": True}})
     def read_file(path: str):
         target = (root / path).resolve()
-        if root not in target.parents and target != root:
+        if root not in target.parents:
             raise ToolError("read_file: path escapes sandbox")
-        return target.read_text(encoding="utf-8")[:20000]
+        if not target.is_file(): raise ToolError("read_file: not a file")
+        try:
+            with target.open(encoding="utf-8") as f: return f.read(20000)
+        except (OSError, UnicodeDecodeError) as e:
+            raise ToolError(f"read_file: {e}") from e
 
     @reg.tool("delete_file", "Delete a file inside the sandbox (dangerous)",
               {"path": {"type": "string", "required": True}}, permission="dangerous")
@@ -126,5 +240,6 @@ def builtin_registry(sandbox_root: str | Path | None = None) -> ToolRegistry:
         target = (root / path).resolve()
         if root not in target.parents:
             raise ToolError("delete_file: path escapes sandbox")
+        if not target.is_file(): raise ToolError("delete_file: not a file")
         target.unlink(); return f"deleted {path}"
     return reg

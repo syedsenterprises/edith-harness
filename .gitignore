@@ -1,5 +1,8 @@
 __pycache__/
 *.pyc
-*.jsonl
-demo-checkpoint.json
 edith-memory.jsonl
+demo-checkpoint.json
+.coverage
+htmlcov/
+dist/
+*.egg-info/

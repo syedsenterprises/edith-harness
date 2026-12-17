@@ -1,0 +1,4 @@
+{"name": "calc-basic", "input": "calc: 6*7", "contains": ["42"]}
+{"name": "calc-parens", "input": "calc: (12+8)*3", "contains": ["60"]}
+{"name": "echo-hello", "input": "hello harness", "contains": ["hello"]}
+{"name": "echo-topic", "input": "explain the router fallback chain", "contains": ["router"]}

@@ -12,17 +12,21 @@ parts that matter in production:
 | **Agents** | Role, capability requirements, tool allowlist, routing preference per agent |
 | **Orchestrator** | **DAG** of steps, parallel where independent, `{step}` templating, retries with backoff, **checkpoint/resume** so crashed runs don't restart |
 | **Tools** | Schema validation, permission tiers (`read`/`write`/`dangerous`), per-tool timeout, audit log, sandboxed file access, AST-safe calculator |
-| **Memory** | Episodic JSONL store, TF-IDF retrieval, tags, TTL expiry, extractive compaction for working memory |
+| **Memory** | Episodic JSONL store, BM25 retrieval, tags, TTL expiry, extractive compaction for working memory |
 | **Guardrails** | Secret/card redaction in *and* out, prompt-injection flagging (treated as data, not orders), approval gates: spend/send/post/delete never run without explicit human approval; some actions denied outright |
 | **Budget** | Token / cost / step caps per run, enforced mid-loop |
-| **Eval** | Assertion cases (contains / not-contains / regex / latency), pass rate, **regression comparison** against a baseline |
+| **Eval** | Assertion cases (contains / not-contains / regex / latency), **JSONL datasets** (built-in `smoke`/`safety`/`tools`), pass rate, **regression comparison** against a baseline |
+| **Plugins** | Validated tool+model bundles, **atomic install**, enable/disable, explicit entry-point discovery — nothing auto-loads ([docs](docs/plugins.md)) |
+| **Streaming** | Incremental provider chunks with pre-first-chunk fallback, plus a safe redacted `run_stream()` stub ([docs](docs/streaming.md)) |
 | **Trace** | Every model/tool/guardrail event logged per run |
 
 ## Quick start
 
 ```bash
 python -m edith_harness.cli demo     # DAG + tools + memory, offline
-python -m edith_harness.cli eval     # eval suite
+python -m edith_harness.cli eval --dataset safety   # built-in eval dataset
+python -m edith_harness.cli ask --stream "calc: 6*7"  # streamed answer
+python -m edith_harness.cli plugins  # discover installed plugins
 python -m edith_harness.cli route    # model ranking
 python -m edith_harness.cli ask "calc: 6*7"
 python -m edith_harness.cli team "add a health-check endpoint"        # full 7-role pipeline
@@ -78,7 +82,7 @@ h = Harness(router=router)
 Add cheaper/faster models to the same router and the fallback chain +
 circuit breaker handle outages and cost caps automatically.
 
-## Custom tools
+## Custom tools & plugins
 
 ```python
 from edith_harness import builtin_registry
@@ -86,6 +90,22 @@ reg = builtin_registry(sandbox_root=".")
 @reg.tool("word_count", "Count words", {"text": {"type": "string", "required": True}})
 def word_count(text): return len(text.split())
 ```
+
+Bundle tools/models as a plugin and install them atomically — a name clash
+or a failing register hook installs nothing, and dangerous tools still need
+human approval:
+
+```python
+from edith_harness import Harness, Plugin, PluginRegistry
+plugins = PluginRegistry()
+plugins.register(Plugin("text-tools", "1.0.0", register=lambda ctx: ctx.tool(
+    "shout", "Uppercase", {"text": {"type": "string", "required": True}})(
+    lambda text: text.upper())))
+h = Harness(plugins=plugins)
+```
+
+See [docs/plugins.md](docs/plugins.md), [docs/streaming.md](docs/streaming.md),
+[docs/evals.md](docs/evals.md) and `examples/`.
 
 ## Design rules
 

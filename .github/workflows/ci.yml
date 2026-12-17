@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Compile check
+        run: python -m compileall -q edith_harness tests benchmarks examples
+      - name: Unit + hardening + fuzz tests (stdlib only, no deps)
+        run: python -m unittest discover -s tests -v
+      - name: CLI smoke
+        run: |
+          python -m edith_harness.cli demo
+          python -m edith_harness.cli eval
+          python -m edith_harness.cli eval --dataset smoke
+          python -m edith_harness.cli eval --dataset safety
+          python -m edith_harness.cli eval --dataset tools
+          python -m edith_harness.cli ask --stream "calc: 6*7"
+          python -m edith_harness.cli plugins
+          python -m edith_harness.cli team --quick "smoke test" > /dev/null
+          python examples/plugin_example.py
+          python examples/streaming_example.py
+          python examples/eval_dataset_example.py
+          python benchmarks/bench.py
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Coverage (dev-only dependency; package itself stays stdlib-only)
+        run: |
+          pip install coverage
+          coverage run -m unittest discover -s tests
+          coverage report --show-missing --fail-under=85
