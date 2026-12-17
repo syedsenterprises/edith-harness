@@ -59,3 +59,19 @@ validates schema constraints (`enum`, `minimum`/`maximum`,
 `minLength`/`maxLength`/`pattern`, `minItems`/`maxItems`), merges other
 registries atomically (`reg.merge(other)`), and exports a JSON-schema-ish
 `reg.manifest()` for UIs and other harnesses.
+
+## v1.4.0: hooks and dependencies
+
+```python
+Plugin("audit", "1.0.0",
+       requires=["base"],                      # install fails if missing/disabled
+       hooks={"before_tool": lambda p: p["tool"] != "delete_file",  # False = veto
+              "after_run":  lambda p: log(p)})
+```
+
+Events: `before_run`, `after_run`, `before_tool`, `after_tool`. Returning
+`False` from a `before_*` hook vetoes the run/tool. Hooks can never
+*approve* anything — dangerous-tool approval stays with the human flag, so
+a plugin cannot widen its own permissions. A raising hook surfaces as
+`PluginError`, never silently ignored (a broken audit hook must not look
+like approval). Disabled plugins' hooks do not run.

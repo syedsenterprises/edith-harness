@@ -29,3 +29,16 @@ Chunks here are **raw, unredacted model text**: a secret split across chunk
 boundaries cannot be redacted reliably. Treat them as untrusted display
 data, never as a safe log. `parse_sse(lines)` is the pure, unit-tested SSE
 delta parser underneath; `collect(chunks)` drains a stream to a dict.
+
+## v1.4.0 additions
+
+- `parse_sse_chunks(lines)` — text deltas as they arrive; native tool-call
+  deltas (argument fragments split across events) assembled onto the final
+  chunk's `tool_calls`. `collect()` returns them too.
+- `redact_stream(chunks)` — secret redaction that survives chunk splits:
+  a secret arriving as `sk-abc` | `def...` is still caught, by holding back
+  a tail window and only emitting past a whitespace cut. Joined output
+  equals `redact(joined input)` for the built-in (whitespace-delimited)
+  patterns at any chunking — property-tested.
+- `stream_router(..., redact_output=True)` pipes the incremental stream
+  through `redact_stream`; `max_chunks` caps runaway streams.

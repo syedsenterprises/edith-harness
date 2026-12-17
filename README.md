@@ -12,20 +12,27 @@ parts that matter in production:
 | **Agents** | Role, capability requirements, tool allowlist, routing preference per agent |
 | **Orchestrator** | **DAG** of steps, parallel where independent, `{step}` templating, retries with backoff, **checkpoint/resume** so crashed runs don't restart |
 | **Tools** | Schema validation, permission tiers (`read`/`write`/`dangerous`), per-tool timeout, audit log, sandboxed file access, AST-safe calculator |
-| **Memory** | Episodic JSONL store, BM25 retrieval, tags, TTL expiry, extractive compaction for working memory |
-| **Guardrails** | Secret/card redaction in *and* out, prompt-injection flagging (treated as data, not orders), approval gates: spend/send/post/delete never run without explicit human approval; some actions denied outright |
+| **Memory** | Episodic JSONL store, **hybrid BM25 + dense (embedding-like hash vectors) retrieval** with RRF fusion, **time decay** (30-day half-life, 0.25 floor) + per-item importance, embeddings-free `bm25`/`lexical` mode, tags, TTL expiry, extractive compaction ([docs](docs/retrieval.md)) |
+| **Tool protocols** | Per-agent `auto`/`native`/`json`/`text`: native JSON schemas + `tool_calls` (parallel calls, id-linked results), or prompt-only protocols for small models — same allowlist/approval path ([docs](docs/protocol.md)) |
+| **Guardrails** | Secret/card redaction in *and* out, **PII redaction** (email/phone/ID formats, opt-in per surface), prompt-injection + **jailbreak-pattern** flagging (treated as data, not orders), approval gates: spend/send/post/delete never run without explicit human approval; some actions denied outright |
 | **Budget** | Token / cost / step caps per run, enforced mid-loop |
 | **Eval** | Assertion cases (contains / not-contains / regex / latency), **JSONL datasets** (built-in `smoke`/`safety`/`tools`), pass rate, **regression comparison** against a baseline |
-| **Plugins** | Validated tool+model bundles, **atomic install**, enable/disable, explicit entry-point discovery — nothing auto-loads ([docs](docs/plugins.md)) |
-| **Streaming** | Incremental provider chunks with pre-first-chunk fallback, plus a safe redacted `run_stream()` stub ([docs](docs/streaming.md)) |
+| **Plugins** | Validated tool+model bundles, **atomic install**, enable/disable, **lifecycle hooks** (observe/veto, never approve), plugin dependencies, explicit entry-point discovery — nothing auto-loads ([docs](docs/plugins.md)) |
+| **Streaming** | Incremental provider chunks with pre-first-chunk fallback, native tool-call delta assembly, **split-secret-safe `redact_stream()`**, plus a safe redacted `run_stream()` stub ([docs](docs/streaming.md)) |
+| **Benchmarks** | `benchmarks/bench.py`: latency median/p95, retrieval recall@5 by mode, `--json`, baseline regression gate |
+| **Concurrency** | `ConcurrencyLimiter` (bounded semaphore, timeout, stats); `Harness(max_concurrent_runs=N)`, bounded parallel eval (`max_workers`) |
+| **Observability** | Structured JSON-lines logging (`StructuredLogger`/`JsonFormatter`), secrets+PII redacted before write; per-run trace |
+| **Eval dashboard** | Self-contained escaped HTML report (`report_html()`, `eval --html report.html`), optional baseline regression section |
 | **Trace** | Every model/tool/guardrail event logged per run |
 
 ## Quick start
 
 ```bash
 python -m edith_harness.cli demo     # DAG + tools + memory, offline
-python -m edith_harness.cli eval --dataset safety   # built-in eval dataset
+python -m edith_harness.cli eval --dataset safety --html report.html  # + HTML dashboard
 python -m edith_harness.cli ask --stream "calc: 6*7"  # streamed answer
+python -m edith_harness.cli ask --protocol native "calc: 6*7"  # native tool calls
+python benchmarks/bench.py --quick          # latency + retrieval quality
 python -m edith_harness.cli plugins  # discover installed plugins
 python -m edith_harness.cli route    # model ranking
 python -m edith_harness.cli ask "calc: 6*7"
@@ -105,7 +112,9 @@ h = Harness(plugins=plugins)
 ```
 
 See [docs/plugins.md](docs/plugins.md), [docs/streaming.md](docs/streaming.md),
-[docs/evals.md](docs/evals.md) and `examples/`.
+[docs/evals.md](docs/evals.md) and `examples/` — including
+`research_agent.py` (memory + DAG), `code_review.py` (DevTeam + security
+gate), and `support_triage.py` (PII/jailbreak guardrails + approval gate).
 
 ## Design rules
 

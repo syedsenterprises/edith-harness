@@ -1,5 +1,13 @@
 """Plugins: explicit, validated bundles of tools + models.
 
+Lifecycle hooks: a plugin may observe/veto harness events
+(``before_run``, ``after_run``, ``before_tool``, ``after_tool``) via
+``hooks={event: fn}``. Returning ``False`` from a ``before_*`` hook vetoes
+the run/tool. Hooks can never *approve* anything — dangerous-tool approval
+stays with the human flag, so a plugin cannot widen its own permissions.
+Plugins may also declare ``requires=[other_plugin_names]``; install fails
+atomically if a requirement is missing or disabled.
+
 Security model: nothing is auto-loaded. A plugin runs only when code the
 operator controls registers it, or when the operator explicitly calls
 discover_entry_points() / load_plugin_module(). Installing is atomic: tools
@@ -16,6 +24,7 @@ from .tools import Tool, ToolRegistry
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
 _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+([-.+][0-9A-Za-z.-]+)?$")
 ENTRY_POINT_GROUP = "edith_harness.plugins"
+HOOK_EVENTS = ("before_run", "after_run", "before_tool", "after_tool")
 
 class PluginError(RuntimeError):
     pass
@@ -28,18 +37,30 @@ class Plugin:
     tools: list[Tool] = field(default_factory=list)
     models: list = field(default_factory=list)          # list[ModelCard]
     register: Callable[["PluginContext"], None] | None = None  # staging hook
+    hooks: dict = field(default_factory=dict)      # event -> callable(payload)
+    requires: list[str] = field(default_factory=list)  # other plugin names
     def __post_init__(self):
         if not _NAME_RE.match(str(self.name)):
             raise PluginError(f"bad plugin name {self.name!r} (lowercase, 2-64 chars)")
         if not _VERSION_RE.match(str(self.version)):
             raise PluginError(f"bad plugin version {self.version!r} (want X.Y.Z)")
+        for event, fn in (self.hooks or {}).items():
+            if event not in HOOK_EVENTS:
+                raise PluginError(f"unknown hook event {event!r} (want {HOOK_EVENTS})")
+            if not callable(fn):
+                raise PluginError(f"hook {event!r} is not callable")
+        for req in self.requires or []:
+            if not _NAME_RE.match(str(req)) or req == self.name:
+                raise PluginError(f"bad requires entry {req!r}")
     def manifest(self) -> dict:
         return {"name": self.name, "version": self.version,
                 "description": self.description,
                 "tools": [t.name for t in self.tools],
                 "models": [m.name for m in self.models],
                 # hook-provided tools/models are only known at install time
-                "register_hook": self.register is not None}
+                "register_hook": self.register is not None,
+                "hooks": sorted(self.hooks or {}),
+                "requires": list(self.requires or [])}
 
 class PluginContext:
     """Staging area handed to Plugin.register; nothing here is live yet."""
@@ -86,9 +107,38 @@ class PluginRegistry:
         return [{**p.manifest(), "enabled": self.is_enabled(p.name)}
                 for p in (self._plugins[n] for n in self.names())]
 
+    def emit(self, event: str, payload: dict):
+        """Run enabled plugins' hooks for ``event`` in name order. Returns
+        False if any hook vetoes (before_* only has effect), else None.
+        A raising hook is a PluginError — never silently ignored, since a
+        broken audit/veto hook must not look like approval."""
+        if event not in HOOK_EVENTS:
+            raise PluginError(f"unknown hook event {event!r}")
+        for name in self.names():
+            if not self.is_enabled(name):
+                continue
+            fn = (self._plugins[name].hooks or {}).get(event)
+            if fn is None:
+                continue
+            try:
+                if fn(dict(payload)) is False:
+                    return False
+            except PluginError:
+                raise
+            except Exception as e:
+                raise PluginError(f"plugin '{name}' hook {event} failed: {e}") from e
+        return None
+
     def install_into(self, tools: ToolRegistry, router=None) -> dict:
         """Atomically install every enabled plugin's tools (and models, if a
         router is given). Any clash or hook failure installs nothing."""
+        for name in self.names():           # dependency check, before staging
+            if not self.is_enabled(name):
+                continue
+            for req in self._plugins[name].requires or []:
+                if not self.is_enabled(req):
+                    raise PluginError(
+                        f"plugin '{name}' requires '{req}' (missing or disabled)")
         staged_tools: list[Tool] = []
         staged_models: list = []
         for name in self.names():

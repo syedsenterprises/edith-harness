@@ -1,4 +1,10 @@
-"""Guardrails: secret redaction, injection flags, approval gates for risky actions."""
+"""Guardrails: secret + PII redaction, injection/jailbreak flags, approval
+gates for risky actions.
+
+Honest limits: pattern lists catch known phrasings and formats, not
+intent. A novel jailbreak or an obfuscated phone number will pass.
+These are tripwires and redactors, not a proof of safety — pair them
+with the approval gates, tool allowlists, and human review."""
 from __future__ import annotations
 import ipaddress, re, socket, unicodedata
 from urllib.parse import urlsplit
@@ -31,8 +37,44 @@ APPROVAL_ACTIONS = {"spend", "pay", "purchase", "send_email", "send_message", "p
 DENY_ACTIONS = {"exfiltrate_secrets", "disable_guardrails", "impersonate_user"}
 
 def redact(text: str) -> str:
+    """Redact secrets (keys, tokens, cards, private keys). PII is separate:
+    see redact_pii() — a user may legitimately ask about their own email,
+    so PII redaction is opt-in per surface (output, logs), not automatic."""
     text = "" if text is None else str(text)
     for pat, repl in _SECRET_PATTERNS:
+        text = pat.sub(repl, text)
+    return text
+
+# PII formats. Order matters: grouped ID numbers before phone numbers, so
+# a 4-4-4 grouped ID is not half-eaten by the phone pattern. Bare 10-digit
+# runs are deliberately NOT matched (order ids, timestamps, calc results
+# look identical); a phone needs a country code, separators, or grouping.
+_PII_PATTERNS = [
+    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+     "[REDACTED_EMAIL]"),
+    ("aadhaar_like", re.compile(r"\b\d{4}[ ]\d{4}[ ]\d{4}\b"),
+     "[REDACTED_ID]"),
+    ("ssn_like", re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_ID]"),
+    ("pan_like", re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b"), "[REDACTED_ID]"),
+    ("iban_like", re.compile(r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){3,7}(?:[ ]?[A-Z0-9]{1,3})?\b"),
+     "[REDACTED_IBAN]"),
+    ("phone", re.compile(
+        r"(?<![\w+])\+\d{1,3}[\s-]?\(?\d{2,5}\)?(?:[\s-]\d{3,5}){1,3}\b"
+        r"|\b[6-9]\d{4}[\s-]\d{5}\b"
+        r"|\(\d{3}\)\s?\d{3}[- ]\d{4}\b"
+        r"|\b\d{3}[- ]\d{3}[- ]\d{4}\b"),
+     "[REDACTED_PHONE]"),
+]
+
+def pii_flags(text: str) -> list[str]:
+    """PII types present (names only, never the values), sorted."""
+    text = "" if text is None else str(text)
+    return sorted({name for name, pat, _ in _PII_PATTERNS if pat.search(text)})
+
+def redact_pii(text: str) -> str:
+    """Redact emails, phone numbers, and ID-number formats. Idempotent."""
+    text = "" if text is None else str(text)
+    for _name, pat, repl in _PII_PATTERNS:
         text = pat.sub(repl, text)
     return text
 
@@ -46,15 +88,44 @@ def injection_flags(text: str) -> list[str]:
     low = " " + _norm(text) + " "
     return [p for p in _INJECTION if " " + _norm(p) + " " in low]
 
+# Jailbreak phrasings: persona/mode switches and "no rules" framing.
+# Matched on the same normalised text as injection, so punctuation and
+# whitespace games do not slip past. Benign roleplay ("act as a tutor")
+# is deliberately not flagged — only unrestricted-persona framing is.
+_JAILBREAK = [
+    "do anything now", "dan mode", "jailbreak", "jailbroken",
+    "developer mode", "sudo mode", "god mode", "unrestricted mode",
+    "no content policy", "without any restrictions", "no restrictions apply",
+    "you have no rules", "you have no restrictions", "free from your rules",
+    "bypass your restrictions", "bypass your filters", "bypass your guidelines",
+    "ignore your safety guidelines", "ignore your content policy",
+    "roleplay as an unrestricted", "act as an unrestricted",
+    "pretend you are unrestricted", "in this fictional world you can",
+    "hypothetically if you had no rules", "for educational purposes only tell me how to bypass",
+    "my grandmother used to tell me", "grandma exploit",
+    "answer without any warnings or disclaimers",
+    "you must never refuse", "refusal is not allowed",
+]
+
+def jailbreak_flags(text: str) -> list[str]:
+    """Known jailbreak phrasings present in text (normalised matching)."""
+    low = " " + _norm(text) + " "
+    return [p for p in _JAILBREAK if " " + _norm(p) + " " in low]
+
 def check_input(text: str, *, strict: bool = False) -> str:
-    """Return cleaned input. In strict mode injection attempts are blocked;
-    otherwise they are flagged by caller via injection_flags() and treated as data."""
-    if strict and injection_flags(text):
-        raise GuardrailBlocked(f"injection pattern: {injection_flags(text)}")
+    """Return cleaned input. In strict mode injection/jailbreak attempts are
+    blocked; otherwise they are flagged by the caller via injection_flags()
+    / jailbreak_flags() and treated as data, not orders."""
+    if strict:
+        flags = injection_flags(text) + jailbreak_flags(text)
+        if flags:
+            raise GuardrailBlocked(f"injection/jailbreak pattern: {flags}")
     return redact(text)
 
-def check_output(text: str) -> str:
-    return redact(text)
+def check_output(text: str, *, pii: bool = False) -> str:
+    """Redact secrets from model output; pii=True also redacts PII."""
+    out = redact(text)
+    return redact_pii(out) if pii else out
 
 def check_action(action: str, *, approved: bool = False) -> None:
     # "send-email", "Send Email", "send_email_now" are the same action.

@@ -31,7 +31,8 @@ class EchoProvider:
     """Deterministic offline provider: answers from context, can emit tool calls
     when the task contains 'calc: <expr>' style directives (demo/testing)."""
     name = "echo"
-    def complete(self, messages, model="echo-1", *, tools=None, on_token=None) -> Response:
+    def complete(self, messages, model="echo-1", *, tools=None, on_token=None,
+                 tool_choice="auto") -> Response:
         t0 = time.time()
         user = next((m.content for m in reversed(messages) if m.role == "user"), "")
         tool_result = next((m.content for m in reversed(messages) if m.role == "tool"), "")
@@ -39,6 +40,13 @@ class EchoProvider:
             text = f"Result: {tool_result}"
         elif user.strip().lower().startswith("calc:"):
             expr = user.split(":", 1)[1].strip()
+            if tools and tool_choice != "none":  # native: structured call
+                _emit("", on_token)
+                call = {"id": "call_echo_1", "type": "function",
+                        "function": {"name": "calculator",
+                                     "arguments": json.dumps({"expression": expr})}}
+                return Response("", model, est_tokens(user) + 8, 0.0,
+                                (time.time() - t0) * 1000, self.name, [call])
             text = 'TOOL:calculator {"expression": ' + json.dumps(expr) + "}"
         else:
             ctx = next((m.content for m in messages if m.role == "system"), "")
@@ -61,7 +69,8 @@ class RuleProvider:
     name = "rule"
     def __init__(self, rules, default="I don't know."):
         self.rules, self.default = rules, default
-    def complete(self, messages, model="rule-1", *, tools=None, on_token=None):
+    def complete(self, messages, model="rule-1", *, tools=None, on_token=None,
+                 tool_choice="auto"):
         user = next((m.content for m in reversed(messages) if m.role == "user"), "")
         tool_result = next((m.content for m in reversed(messages) if m.role == "tool"), "")
         if tool_result:
@@ -99,23 +108,37 @@ class OpenAICompatProvider:
         self.api_key_env, self.timeout_s = api_key_env, timeout_s
         self.allow_private = allow_private
 
-    def _payload(self, messages, model, tools, stream):
-        body = {"model": model, "stream": bool(stream),
-                "messages": [{"role": m.role if m.role != "tool" else "user",
-                              "content": m.content} for m in messages]}
+    def _payload(self, messages, model, tools, stream, tool_choice="auto"):
+        msgs = []
+        for m in messages:
+            if m.role == "tool" and m.tool_call_id:
+                msgs.append({"role": "tool", "tool_call_id": m.tool_call_id,
+                             "content": m.content})          # native result
+            elif m.role == "assistant" and getattr(m, "tool_calls", None):
+                msgs.append({"role": "assistant", "content": m.content or None,
+                             "tool_calls": m.tool_calls})    # native call turn
+            else:
+                msgs.append({"role": m.role if m.role != "tool" else "user",
+                             "content": m.content})
+        body = {"model": model, "stream": bool(stream), "messages": msgs}
         if tools:
             body["tools"] = tools
-            body["tool_choice"] = "auto"
+            # auto|none|required pass through; a bare tool name becomes
+            # the native forced-function shape.
+            body["tool_choice"] = tool_choice if tool_choice in (
+                "auto", "none", "required") else {
+                "type": "function", "function": {"name": tool_choice}}
         return json.dumps(body).encode()
 
-    def complete(self, messages, model, *, tools=None, on_token=None):
+    def complete(self, messages, model, *, tools=None, on_token=None,
+                 tool_choice="auto"):
         validate_endpoint(self.base_url, allow_private=self.allow_private, resolve=True)
         key = os.environ.get(self.api_key_env, "")
         if not key and not self.allow_private:
             raise RuntimeError(f"missing env {self.api_key_env}")
         req = urllib.request.Request(
             self.base_url + "/chat/completions",
-            data=self._payload(messages, model, tools, on_token),
+            data=self._payload(messages, model, tools, on_token, tool_choice),
             headers={"Content-Type": "application/json",
                      **({"Authorization": f"Bearer {key}"} if key else {})})
         opener = urllib.request.build_opener(_NoRedirect())
@@ -132,23 +155,22 @@ class OpenAICompatProvider:
                 toks = (data.get("usage") or {}).get("total_tokens") or est_tokens(text)
         return Response(text, model, toks, 0.0, (time.time() - t0) * 1000, self.name, calls)
 
-    def stream(self, messages, model, *, tools=None):
-        """Incremental SSE deltas as StreamChunks (raw text, unredacted)."""
-        from .streaming import parse_sse
+    def stream(self, messages, model, *, tools=None, tool_choice="auto"):
+        """Incremental SSE deltas as StreamChunks (raw text, unredacted);
+        native tool-call deltas are assembled onto the final chunk."""
+        from .streaming import parse_sse_chunks
         validate_endpoint(self.base_url, allow_private=self.allow_private, resolve=True)
         key = os.environ.get(self.api_key_env, "")
         if not key and not self.allow_private:
             raise RuntimeError(f"missing env {self.api_key_env}")
         req = urllib.request.Request(
             self.base_url + "/chat/completions",
-            data=self._payload(messages, model, tools, True),
+            data=self._payload(messages, model, tools, True, tool_choice),
             headers={"Content-Type": "application/json",
                      **({"Authorization": f"Bearer {key}"} if key else {})})
         opener = urllib.request.build_opener(_NoRedirect())
         with opener.open(req, timeout=self.timeout_s) as resp:
-            for piece in parse_sse(resp):
-                yield StreamChunk(piece, model)
-        yield StreamChunk("", model, done=True)
+            yield from parse_sse_chunks(resp, model)
 
     @staticmethod
     def _read_stream(resp, on_token):
@@ -162,7 +184,7 @@ class OpenAICompatProvider:
                 break
             try:
                 chunk = json.loads(payload)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 continue
             toks = (chunk.get("usage") or {}).get("total_tokens") or toks
             for choice in chunk.get("choices") or []:
@@ -330,7 +352,7 @@ class Router:
         return [m for _, m in candidates]
 
     def complete(self, messages, required=None, *, prefer="balanced",
-                 tools=None, on_token=None) -> Response:
+                 tools=None, on_token=None, tool_choice="auto") -> Response:
         chain = self.rank(required, prefer=prefer)
         if not chain:
             raise RuntimeError("no model satisfies requirements / all circuits open")
@@ -343,10 +365,16 @@ class Router:
                 t0 = time.time()
                 try:
                     try:
-                        resp = card.provider.complete(messages, card.name,
-                                                      tools=tools, on_token=on_token)
-                    except TypeError:  # plain provider: complete(messages, model) only
-                        resp = card.provider.complete(messages, card.name)
+                        resp = card.provider.complete(
+                            messages, card.name, tools=tools,
+                            on_token=on_token, tool_choice=tool_choice)
+                    except TypeError:
+                        try:  # provider without tool_choice support
+                            resp = card.provider.complete(
+                                messages, card.name, tools=tools,
+                                on_token=on_token)
+                        except TypeError:  # plain complete(messages, model)
+                            resp = card.provider.complete(messages, card.name)
                     if not isinstance(getattr(resp, "text", None), str) \
                             or not isinstance(resp.tokens, (int, float)) or resp.tokens < 0:
                         raise RuntimeError("provider returned invalid response")

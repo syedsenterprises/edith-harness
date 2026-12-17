@@ -32,12 +32,19 @@ jobs:
           python -m edith_harness.cli eval --dataset safety
           python -m edith_harness.cli eval --dataset tools
           python -m edith_harness.cli ask --stream "calc: 6*7"
+          python -m edith_harness.cli ask --protocol native "calc: 6*7"
           python -m edith_harness.cli plugins
           python -m edith_harness.cli team --quick "smoke test" > /dev/null
           python examples/plugin_example.py
           python examples/streaming_example.py
           python examples/eval_dataset_example.py
-          python benchmarks/bench.py
+          python examples/native_tools_example.py
+          python examples/hybrid_memory_example.py
+          python examples/research_agent.py
+          python examples/code_review.py
+          python examples/support_triage.py
+          python -m edith_harness.cli eval --dataset smoke --html /tmp/eval-report.html --workers 2
+          python benchmarks/bench.py --quick
 
   coverage:
     runs-on: ubuntu-latest

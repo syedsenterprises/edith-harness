@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "edith-harness"
-version = "1.3.0"
-description = "Clean-room stdlib-only multi-agent harness: router, DAG orchestrator, tools, memory, guardrails, evals"
+version = "3.0.0"
+description = "Clean-room stdlib-only multi-agent harness: router, DAG orchestrator, native/text/JSON tool protocols, hybrid BM25+dense memory, plugins, streaming, guardrails, evals"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

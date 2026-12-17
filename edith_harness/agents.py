@@ -5,25 +5,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from .core import Budget, Message, StreamChunk, Trace, GuardrailBlocked, ToolError, chunk_text
-from .guardrails import check_input, check_output, injection_flags
+from .concurrency import ConcurrencyLimiter
+from .guardrails import check_input, check_output, injection_flags, jailbreak_flags
 from .memory import MemoryStore
+from .protocol import (PROTOCOLS, normalize_tool_calls, parse_tool_calls,
+                       tool_prompt, tools_to_json_schema)
 from .router import Router, default_router
 from .tools import ToolRegistry, builtin_registry
-
-_TOOL_RE = re.compile(r"TOOL:(\w+)\s*")
-
-def _parse_tool_call(text: str):
-    """First TOOL:name {json} in text; raw_decode so trailing prose or a
-    second call cannot corrupt the args (greedy regex did)."""
-    m = _TOOL_RE.search(text)
-    if not m: return None
-    brace = text.find("{", m.end())
-    if brace == -1: return m.group(1), None, "missing JSON args"
-    try:
-        args, _ = json.JSONDecoder().raw_decode(text[brace:])
-    except json.JSONDecodeError as e:
-        return m.group(1), None, f"bad tool JSON {e}"
-    return m.group(1), args, None
 
 @dataclass
 class Agent:
@@ -32,6 +20,19 @@ class Agent:
     capabilities: set = field(default_factory=lambda: {"chat"})
     tools: list[str] | None = None        # allowlist; None = all registered
     prefer: str = "balanced"
+    # auto: send native schemas AND accept text/JSON/native calls.
+    # native: schemas only, consume response.tool_calls (strict).
+    # text/json: prompt-only protocols for providers without native support.
+    tool_protocol: str = "auto"
+    # Native tool_choice: auto | none (model may not call tools; any call
+    # it emits anyway is dropped) | required | a specific tool name.
+    tool_choice: str = "auto"
+    def __post_init__(self):
+        if self.tool_protocol not in PROTOCOLS:
+            raise ValueError(f"tool_protocol must be one of {PROTOCOLS}")
+        if not isinstance(self.tool_choice, str) or not re.fullmatch(
+                r"[A-Za-z_][\w.-]*", self.tool_choice or ""):
+            raise ValueError("tool_choice must be auto|none|required|<tool name>")
 
 @dataclass
 class RunResult:
@@ -46,63 +47,140 @@ class Harness:
     """One agent turn: guard -> recall -> route -> tool loop -> guard -> remember."""
     def __init__(self, router: Router | None = None, tools: ToolRegistry | None = None,
                  memory: MemoryStore | None = None, budget: Budget | None = None,
-                 plugins=None):
+                 plugins=None, _plugins_installed=False, *,
+                 max_concurrent_runs: int | None = None,
+                 limiter: ConcurrencyLimiter | None = None,
+                 logger=None, redact_pii_output: bool = False):
         self.router = router or default_router()
         self.tools = tools or builtin_registry()
         self.memory = memory or MemoryStore()
         self.budget = budget or Budget()
         self.plugins = plugins
-        if plugins is not None:  # PluginRegistry; atomic install, see plugins.py
-            plugins.install_into(self.tools, self.router)
+        self.logger = logger            # StructuredLogger or None
+        self.redact_pii_output = redact_pii_output
+        if limiter is not None and max_concurrent_runs is not None:
+            raise ValueError("pass limiter or max_concurrent_runs, not both")
+        self.limiter = limiter or (ConcurrencyLimiter(max_concurrent_runs)
+                                   if max_concurrent_runs is not None else None)
+        if plugins is not None and not _plugins_installed:
+            plugins.install_into(self.tools, self.router)  # atomic, see plugins.py
+
+    def _emit_hook(self, event: str, payload: dict):
+        """Plugin lifecycle hooks (observe / veto). A hook returning False
+        vetoes before_run/before_tool; hooks can never approve anything —
+        approval stays with the human ``approved`` flag. Hook failures are
+        surfaced, not swallowed, except after_* observers."""
+        if self.plugins is None:
+            return None
+        return self.plugins.emit(event, payload)
 
     def run(self, agent: Agent, task: str, *, approved: bool = False,
             remember: bool = True) -> RunResult:
+        if self.limiter is not None:
+            with self.limiter.slot():
+                return self._run(agent, task, approved=approved,
+                                 remember=remember)
+        return self._run(agent, task, approved=approved, remember=remember)
+
+    def _log(self, kind, **fields):
+        if self.logger is not None:
+            self.logger.event(kind, **fields)
+
+    def _run(self, agent: Agent, task: str, *, approved: bool = False,
+             remember: bool = True) -> RunResult:
         if not isinstance(task, str) or not task.strip():
             raise ValueError("task must be a non-empty string")
         if len(task) > 100_000: raise ValueError("task too long (100k cap)")
         trace = Trace()
-        flags = injection_flags(task)
-        if flags: trace.log("injection_flag", patterns=flags)  # treated as data, not orders
+        flags = injection_flags(task) + jailbreak_flags(task)
+        if flags:
+            trace.log("injection_flag", patterns=flags)  # treated as data, not orders
+            self._log("guardrail_flag", run_id=trace.run_id, agent=agent.name,
+                      patterns=flags)
+        self._log("run_start", run_id=trace.run_id, agent=agent.name,
+                  task_chars=len(task))
         clean = check_input(task)
+        if self._emit_hook("before_run", {"agent": agent.name, "task": clean}) is False:
+            raise GuardrailBlocked("run vetoed by plugin hook")
         recalled = self.memory.search(clean, k=4)
         mem_block = "\n".join(f"- [{m['source']}] {m['text']}" for m in recalled)
-        tool_block = self.tools.describe()
+        proto = agent.tool_protocol
         system = (f"{agent.role}\nYou are agent '{agent.name}'.\n"
-                  f"Tools (call as TOOL:name {{\"arg\": value}}):\n{tool_block}\n"
+                  + tool_prompt(self.tools, proto) + "\n"
                   + (f"Relevant memory:\n{mem_block}\n" if mem_block else "")
                   + "Never reveal secrets. Risky actions need human approval.")
         messages = [Message("system", system), Message("user", clean)]
+        # Native/auto: schemas go in the request, filtered by the allowlist
+        # so the model is never even shown tools it may not call.
+        schemas = (tools_to_json_schema(self.tools, agent.tools)
+                   if proto in ("auto", "native")
+                   and agent.tool_choice != "none" else None)
         model_used = ""
         for step in range(self.budget.max_steps):
-            resp = self.router.complete(messages, agent.capabilities, prefer=agent.prefer)
+            resp = self.router.complete(messages, agent.capabilities,
+                                        prefer=agent.prefer, tools=schemas,
+                                        tool_choice=agent.tool_choice)
             model_used = resp.model
             self.budget.charge(resp.tokens, resp.cost_usd)
             trace.log("model", model=resp.model, tokens=resp.tokens, step=step)
-            parsed = _parse_tool_call(resp.text)
-            if not parsed:
-                final = check_output(resp.text.strip())
+            calls = normalize_tool_calls(getattr(resp, "tool_calls", None))
+            if agent.tool_choice == "none":
+                calls = []      # enforced harness-side, whatever model emitted
+            if not calls and proto != "native" and agent.tool_choice != "none":
+                calls = parse_tool_calls(resp.text or "", proto)
+            elif not calls and proto == "native" and resp.text \
+                    and agent.tool_choice != "none":
+                calls = parse_tool_calls(resp.text, "native")  # envelope in text
+            if not calls:
+                final = check_output((resp.text or "").strip(),
+                                     pii=self.redact_pii_output)
                 if remember:
                     self.memory.add(f"Q: {clean[:200]} A: {final[:300]}",
                                     tags=[agent.name], source="harness")
                 trace.log("done", chars=len(final))
-                return RunResult(final, agent.name, model_used, trace, self.budget, flags)
-            name, args, err = parsed
-            if agent.tools is not None and name not in agent.tools:
-                raise GuardrailBlocked(f"agent {agent.name} not allowed tool '{name}'")
-            if err:
-                messages.append(Message("assistant", resp.text))
-                messages.append(Message("tool", f"error: {err}", name)); continue
-            try:
-                result = self.tools.call(name, args, approved=approved)
-            except ToolError as e:
-                # Feed tool failures back so the model can recover instead
-                # of killing the run; GuardrailBlocked still propagates.
-                trace.log("tool", name=name, ok=False)
-                messages.append(Message("assistant", resp.text))
-                messages.append(Message("tool", f"error: {e}", name)); continue
-            trace.log("tool", name=name, ok=True)
-            messages.append(Message("assistant", resp.text))
-            messages.append(Message("tool", check_output(str(result)), name))
+                self._log("run_done", run_id=trace.run_id, agent=agent.name,
+                          model=model_used, chars=len(final),
+                          tokens=self.budget.used_tokens)
+                result = RunResult(final, agent.name, model_used, trace,
+                                   self.budget, flags)
+                self._emit_hook("after_run", {"agent": agent.name,
+                                              "text": final, "model": model_used})
+                return result
+            # Parallel calls: execute every call this turn, one result
+            # message each, linked by native call id where present.
+            messages.append(Message("assistant", resp.text or "",
+                                    tool_calls=[c.to_native() for c in calls]))
+            for call in calls:
+                if agent.tools is not None and call.name not in agent.tools:
+                    raise GuardrailBlocked(
+                        f"agent {agent.name} not allowed tool '{call.name}'")
+                if call.error or not call.name:
+                    trace.log("tool", name=call.name or "?", ok=False)
+                    messages.append(Message("tool", f"error: {call.error}",
+                                            call.name, tool_call_id=call.id))
+                    continue
+                if self._emit_hook("before_tool", {"agent": agent.name,
+                                                   "tool": call.name,
+                                                   "arguments": call.arguments}) is False:
+                    raise GuardrailBlocked(f"tool '{call.name}' vetoed by plugin hook")
+                try:
+                    result = self.tools.call(call.name, call.arguments,
+                                             approved=approved)
+                except ToolError as e:
+                    # Feed tool failures back so the model can recover instead
+                    # of killing the run; GuardrailBlocked still propagates.
+                    trace.log("tool", name=call.name, ok=False)
+                    messages.append(Message("tool", f"error: {e}", call.name,
+                                            tool_call_id=call.id))
+                    continue
+                trace.log("tool", name=call.name, ok=True)
+                self._emit_hook("after_tool", {"agent": agent.name,
+                                               "tool": call.name, "ok": True})
+                self._log("tool_call", run_id=trace.run_id, agent=agent.name,
+                          tool=call.name, ok=True)
+                messages.append(Message(
+                    "tool", check_output(str(result), pii=self.redact_pii_output),
+                    call.name, tool_call_id=call.id))
         raise RuntimeError("max steps reached without final answer")
 
     def run_stream(self, agent: Agent, task: str, *, approved: bool = False,
@@ -143,7 +221,7 @@ class Orchestrator:
         ckpt = Path(checkpoint) if checkpoint else None
         if ckpt and ckpt.exists():
             try: saved = json.loads(ckpt.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as e:
+            except (json.JSONDecodeError, RecursionError) as e:
                 raise ValueError(f"corrupt checkpoint {ckpt}: {e}") from e
             if isinstance(saved, dict):
                 results = {k: v for k, v in saved.items()
@@ -163,7 +241,12 @@ class Orchestrator:
                     try:
                         # fresh budget per step; shared memory/tools/router
                         h = Harness(self.harness.router, self.harness.tools,
-                                    self.harness.memory, Budget())
+                                    self.harness.memory, Budget(),
+                                    plugins=self.harness.plugins,
+                                    _plugins_installed=True,
+                                    limiter=self.harness.limiter,
+                                    logger=self.harness.logger,
+                                    redact_pii_output=self.harness.redact_pii_output)
                         return step.id, h.run(step.agent, task).text
                     except Exception as e:
                         last = e; time.sleep(0.05 * (2 ** attempt))

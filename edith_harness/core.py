@@ -12,6 +12,7 @@ class StreamChunk:
     model: str = ""
     done: bool = False
     tokens: int = 0
+    tool_calls: list = field(default_factory=list)  # assembled native calls (final chunk)
 
 def chunk_text(text: str, max_chars: int = 24) -> list[str]:
     """Word-preserving chunks for streaming stubs; join() restores text."""
@@ -35,6 +36,8 @@ class Message:
     role: str  # system|user|assistant|tool
     content: str
     name: str = ""
+    tool_calls: list = field(default_factory=list)  # native calls (assistant turn)
+    tool_call_id: str = ""                          # native result linkage (tool turn)
 
 @dataclass
 class Budget:

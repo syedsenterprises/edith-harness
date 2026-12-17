@@ -141,10 +141,16 @@ class ToolRegistry:
             result = ex.submit(tool.func, **args).result(timeout=tool.timeout_s)
             entry["ok"] = True
             return result
+        except GuardrailBlocked:
+            raise
         except FuturesTimeout:
             # shutdown(wait=True) here would block until the hung tool
             # finishes, making the timeout meaningless.
             raise ToolError(f"{name}: timed out after {tool.timeout_s}s")
+        except ToolError:
+            raise
+        except Exception as e:  # tool bug: feed back, don't kill the run; redact
+            raise ToolError(f"{name}: {redact(str(e))[:300]}") from e
         finally:
             ex.shutdown(wait=False, cancel_futures=True)
             self.audit.append(entry)
