@@ -35,6 +35,7 @@ jobs:
           python -m edith_harness.cli ask --protocol native "calc: 6*7"
           python -m edith_harness.cli plugins
           python -m edith_harness.cli team --quick "smoke test" > /dev/null
+          python examples/cookbook.py
           python examples/plugin_example.py
           python examples/streaming_example.py
           python examples/eval_dataset_example.py

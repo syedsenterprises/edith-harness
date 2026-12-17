@@ -111,7 +111,8 @@ plugins.register(Plugin("text-tools", "1.0.0", register=lambda ctx: ctx.tool(
 h = Harness(plugins=plugins)
 ```
 
-See [docs/plugins.md](docs/plugins.md), [docs/streaming.md](docs/streaming.md),
+See the [cookbook](docs/cookbook.md) (`examples/cookbook.py` runs every recipe offline),
+[docs/plugins.md](docs/plugins.md), [docs/streaming.md](docs/streaming.md),
 [docs/evals.md](docs/evals.md) and `examples/` — including
 `research_agent.py` (memory + DAG), `code_review.py` (DevTeam + security
 gate), and `support_triage.py` (PII/jailbreak guardrails + approval gate).

@@ -1,4 +1,5 @@
 import io, json, os, tempfile, unittest
+from pathlib import Path
 from contextlib import redirect_stdout
 from edith_harness.cli import main
 
@@ -32,7 +33,7 @@ class TestCLI(unittest.TestCase):
     def test_eval_file_and_html(self):
         with tempfile.TemporaryDirectory() as d:
             cases = os.path.join(d,"c.jsonl"); html = os.path.join(d,"r.html")
-            open(cases,"w").write(json.dumps({"name":"c","input":"calc: 6*7","contains":["42"]})+"\n")
+            Path(cases).write_text(json.dumps({"name":"c","input":"calc: 6*7","contains":["42"]})+"\n")
             code,out=self.run_cli(["eval","--file",cases,"--html",html])
             self.assertEqual(code,0); self.assertTrue(os.path.exists(html))
     def test_team_and_unknown(self):
