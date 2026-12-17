@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "edith-harness"
+version = "1.0.0"
+description = "Clean-room stdlib-only multi-agent harness: router, DAG orchestrator, tools, memory, guardrails, evals"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Syeds Enterprises" }]
+dependencies = []
+
+[tool.setuptools]
+packages = ["edith_harness"]

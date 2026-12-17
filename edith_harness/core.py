@@ -1,0 +1,47 @@
+"""Core types: messages, budget, tracing. Stdlib only, clean-room."""
+from __future__ import annotations
+import time, uuid
+from dataclasses import dataclass, field, asdict
+
+def est_tokens(text: str) -> int:
+    return max(1, (len(text) + 3) // 4)
+
+@dataclass
+class Message:
+    role: str  # system|user|assistant|tool
+    content: str
+    name: str = ""
+
+@dataclass
+class Budget:
+    max_tokens: int = 100_000
+    max_cost_usd: float = 1.0
+    max_steps: int = 25
+    used_tokens: int = 0
+    used_cost_usd: float = 0.0
+    used_steps: int = 0
+    def charge(self, tokens: int, cost: float = 0.0) -> None:
+        self.used_tokens += tokens; self.used_cost_usd += cost; self.used_steps += 1
+        if self.used_tokens > self.max_tokens: raise BudgetExceeded(f"token budget {self.max_tokens}")
+        if self.used_cost_usd > self.max_cost_usd: raise BudgetExceeded(f"cost budget ${self.max_cost_usd}")
+        if self.used_steps > self.max_steps: raise BudgetExceeded(f"step budget {self.max_steps}")
+    def remaining(self) -> dict:
+        return {"tokens": self.max_tokens - self.used_tokens,
+                "cost_usd": round(self.max_cost_usd - self.used_cost_usd, 6),
+                "steps": self.max_steps - self.used_steps}
+
+class BudgetExceeded(RuntimeError): pass
+class GuardrailBlocked(RuntimeError): pass
+class ToolError(RuntimeError): pass
+
+@dataclass
+class Trace:
+    run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    events: list = field(default_factory=list)
+    def log(self, kind: str, **data) -> None:
+        self.events.append({"t": round(time.time(), 3), "kind": kind, **data})
+    def summary(self) -> dict:
+        kinds: dict = {}
+        for e in self.events: kinds[e["kind"]] = kinds.get(e["kind"], 0) + 1
+        return {"run_id": self.run_id, "events": len(self.events), "kinds": kinds}
+    def to_dict(self) -> dict: return asdict(self)
